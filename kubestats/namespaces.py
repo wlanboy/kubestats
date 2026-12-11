@@ -51,6 +51,8 @@ def get_namespace(cluster: Cluster, name: str) -> NamespaceInfo:
     except ApiException as e:
         if e.status == 404:
             raise RequestError(404, f"Namespace {name!r} not found", path) from e
+        if not e.status:  # API server unreachable: nothing else will work either
+            raise
         logger.warning("Cannot read namespace %s (%s), labels unknown", name, reason(e))
         return NamespaceInfo(name=name, labels={})
 

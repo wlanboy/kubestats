@@ -60,7 +60,7 @@ def _table(title: str, first_column: str) -> Table:
     Headers never wrap and keep their full width; when the terminal is too
     narrow, the first column folds instead of turning headers into '…'.
     """
-    table = Table(title=title, box=box.SIMPLE_HEAD)
+    table = Table(title=title, box=box.SIMPLE_HEAD, collapse_padding=True, pad_edge=False)
     table.add_column(first_column, style="cyan", overflow="fold", min_width=8)
     return table
 
@@ -153,8 +153,8 @@ def render_adoption_workloads(stats: list[AdoptionStat]) -> Table:
 
 _HYGIENE: list[tuple[str, Callable[[AdoptionStat], str], str]] = [
     ("REQUESTS", lambda s: _of(s.pods_with_requests, s.pod_count), "right"),
-    ("MEM-LIMIT", lambda s: _of(s.pods_with_memory_limit, s.pod_count), "right"),
-    ("CPU-LIMIT", lambda s: _of(s.pods_with_cpu_limit, s.pod_count), "right"),
+    ("MEM-LIM", lambda s: _of(s.pods_with_memory_limit, s.pod_count), "right"),
+    ("CPU-LIM", lambda s: _of(s.pods_with_cpu_limit, s.pod_count), "right"),
     ("PROBES", lambda s: _of(s.pods_with_probes, s.probe_pod_count), "right"),
     ("PDB", lambda s: _of(s.pdb_covered_workloads, s.replicated_workloads), "right"),
     ("HPA", lambda s: _n(s.hpa_count), "right"),
@@ -176,12 +176,10 @@ def render_adoption_platform(stats: list[AdoptionStat]) -> Table:
         ("INGRESS", lambda s: _n(s.ingress_count), "right"),
         ("GATEWAY", lambda s: _n(s.gateway_count), "right"),
         ("GW-ROUTES", lambda s: _n(s.gateway_route_count), "right"),
-        ("FLUX", lambda s: _n(s.flux_resources), "right"),
-        ("ARGO", lambda s: _n(s.argocd_resources), "right"),
-        ("GITOPS", lambda s: _of(s.gitops_workloads, s.workload_count), "right"),
     ]
     if show_oc:
         cols.append(("ROUTES", lambda s: _n(s.route_count), "right"))
+
     # In the TOTAL row the yes/no columns become "namespaces with it / all".
     def share(attr: str) -> Callable[[AdoptionStat, int], str]:
         return lambda t, n: _of(getattr(t, attr), n)
@@ -191,12 +189,20 @@ def render_adoption_platform(stats: list[AdoptionStat]) -> Table:
 
     totals = [share("has_network_policy"), share("has_resource_quota"),
               share("has_limit_range")] + [same(col[1]) for col in cols[3:]]
-    return _adoption_table("Platform Features per Namespace", stats, cols, totals)
+    return _adoption_table("Guardrails and Traffic per Namespace", stats, cols, totals)
+
+
+def render_adoption_gitops(stats: list[AdoptionStat]) -> Table:
+    return _adoption_table("GitOps per Namespace", stats, [
+        ("FLUX", lambda s: _n(s.flux_resources), "right"),
+        ("ARGO", lambda s: _n(s.argocd_resources), "right"),
+        ("MANAGED", lambda s: _of(s.gitops_workloads, s.workload_count), "right"),
+    ])
 
 
 def render_adoption(stats: list[AdoptionStat]) -> list[Table]:
     return [render_adoption_workloads(stats), render_adoption_hygiene(stats),
-            render_adoption_platform(stats)]
+            render_adoption_platform(stats), render_adoption_gitops(stats)]
 
 
 # ---------------------------------------------------------------------------
@@ -204,35 +210,42 @@ def render_adoption(stats: list[AdoptionStat]) -> list[Table]:
 # ---------------------------------------------------------------------------
 
 def render_istio(stats: list[IstioNamespaceStat]) -> Table:
+    """Enrollment. Columns without data in any namespace are left out."""
     table = _table("Istio Namespace Enrollment", "NAMESPACE")
-    show_ambient = any(s.ambient_count for s in stats)
-    show_gateways = any(s.gateway_pod_count for s in stats)
+
+    def shown(attr: str) -> bool:
+        return any(getattr(s, attr) for s in stats)
+
+    columns: list[tuple[str, Callable[[IstioNamespaceStat], str]]] = [
+        ("PODS", lambda s: _n(s.pod_count)),
+        ("ELIG", lambda s: _n(s.mesh_eligible_pods)),
+        ("SIDECAR", lambda s: _n(s.sidecar_count)),
+    ]
+    if shown("ambient_count"):
+        columns.append(("AMBIENT", lambda s: _n(s.ambient_count)))
+    columns.append(("MESH%", lambda s: _pct(s.meshed_pods, s.mesh_eligible_pods)))
+    if shown("missing_sidecar_count"):
+        columns.append(("MISSING", lambda s: (f"[yellow]{s.missing_sidecar_count}[/yellow]"
+                                              if s.missing_sidecar_count
+                                              else _n(s.missing_sidecar_count))))
+    if shown("opt_out_count"):
+        columns.append(("OPT-OUT", lambda s: _n(s.opt_out_count)))
+    if shown("gateway_pod_count"):
+        columns.append(("GW", lambda s: _n(s.gateway_pod_count)))
+    show_proxy = shown("proxy_versions")
 
     _col(table, "INJECTION", "center")
-    _col(table, "PODS")
-    _col(table, "ELIGIBLE")
-    _col(table, "SIDECARS")
-    if show_ambient:
-        _col(table, "AMBIENT")
-    _col(table, "COVERAGE")
-    _col(table, "OPT-OUT")
-    _col(table, "MISSING")
-    if show_gateways:
-        _col(table, "GATEWAYS")
-    _col(table, "PROXY", "left")
+    for header, _ in columns:
+        _col(table, header)
+    if show_proxy:
+        table.add_column("PROXY", overflow="fold")
+    table.caption = ("ELIG pods that can join the mesh (no gateways, hostNetwork or static "
+                     "pods), MESH% of them with sidecar or ambient, GW Istio gateway pods")
 
     def row(s: IstioNamespaceStat, injection: str) -> list[str]:
-        coverage = _pct(s.meshed_pods, s.mesh_eligible_pods)
-        missing = _n(s.missing_sidecar_count)
-        if s.missing_sidecar_count:
-            missing = f"[yellow]{missing}[/yellow]"
-        cells = [injection, _n(s.pod_count), _n(s.mesh_eligible_pods), _n(s.sidecar_count)]
-        if show_ambient:
-            cells.append(_n(s.ambient_count))
-        cells += [coverage, _n(s.opt_out_count), missing]
-        if show_gateways:
-            cells.append(_n(s.gateway_pod_count))
-        cells.append(", ".join(s.proxy_versions))
+        cells = [injection, *(cell(s) for _, cell in columns)]
+        if show_proxy:
+            cells.append(", ".join(s.proxy_versions))
         return cells
 
     for s in stats:
@@ -261,25 +274,30 @@ def _count_table(title: str, stats: list[IstioNamespaceStat],
 
 
 def render_istio_traffic(stats: list[IstioNamespaceStat]) -> Table:
-    return _count_table("Istio Traffic Resources per Namespace", stats, [
-        ("VirtualServices", "virtual_services"),
-        ("DestinationRules", "destination_rules"),
-        ("Gateways", "gateways"),
-        ("ServiceEntries", "service_entries"),
-        ("WorkloadEntries", "workload_entries"),
-        ("Sidecars", "sidecars"),
-        ("EnvoyFilters", "envoy_filters"),
-        ("Telemetry", "telemetries"),
+    table = _count_table("Istio Traffic Resources per Namespace", stats, [
+        ("VS", "virtual_services"),
+        ("DR", "destination_rules"),
+        ("GW", "gateways"),
+        ("SE", "service_entries"),
+        ("WE", "workload_entries"),
+        ("SIDECAR", "sidecars"),
+        ("ENVOYFILTER", "envoy_filters"),
+        ("TELEMETRY", "telemetries"),
     ])
+    table.caption = ("VS VirtualService, DR DestinationRule, GW Gateway, "
+                     "SE ServiceEntry, WE WorkloadEntry")
+    return table
 
 
 def render_istio_policies(stats: list[IstioNamespaceStat]) -> Table:
     table = _table("Istio Security Policies per Namespace", "NAMESPACE")
-    _col(table, "PeerAuthentication")
-    _col(table, "AuthorizationPolicies")
-    _col(table, "RequestAuthentication")
-    _col(table, "mTLS-MODE", "center")
+    _col(table, "PEERAUTH")
+    _col(table, "AUTHZ")
+    _col(table, "REQAUTH")
+    table.add_column("mTLS", justify="center", min_width=6)
     _col(table, "OVERRIDES")
+    table.caption = ("PEERAUTH PeerAuthentication, AUTHZ AuthorizationPolicy, "
+                     "REQAUTH RequestAuthentication")
 
     for s in stats:
         mode = _n(s.mtls_mode)

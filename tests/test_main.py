@@ -130,3 +130,11 @@ def test_doctor_scopes_namespaced_checks() -> None:
     assert ("customresourcedefinitions", None) in seen
     assert any(p.gvr.plural == "routes" for p in perms)
     assert all(p.allowed for p in perms)
+
+
+def test_unreachable_api_server_aborts(api: FakeApiServer) -> None:
+    api.fail(0, "connect timeout (10.0.0.1:6443)", plural="pods")
+    result = _run("adoption")
+    assert result.exit_code == main.EXIT_ERROR
+    assert "Cannot reach the API server" in result.output
+    assert "Workloads per Namespace" not in result.output

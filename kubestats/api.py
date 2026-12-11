@@ -153,6 +153,27 @@ def current_context(kubeconfig: str | None = None, context: str | None = None) -
     return context or (active or {}).get("name", "unknown")
 
 
+def transport_reason(e: urllib3.exceptions.HTTPError) -> str:
+    """Short text for a transport error: the innermost cause and the host."""
+    inner: BaseException = e
+    if isinstance(e, urllib3.exceptions.MaxRetryError) and e.reason is not None:
+        inner = e.reason
+    host = ""
+    pool = getattr(e, "pool", None)
+    if pool is not None and getattr(pool, "host", None):
+        host = f" ({pool.host}:{pool.port})"
+    text = type(inner).__name__
+    if isinstance(inner, urllib3.exceptions.ConnectTimeoutError):
+        text = "connect timeout"
+    elif isinstance(inner, urllib3.exceptions.ReadTimeoutError):
+        text = "read timeout"
+    elif isinstance(inner, urllib3.exceptions.NewConnectionError):
+        text = "connection refused or host unreachable"
+    elif isinstance(inner, urllib3.exceptions.SSLError):
+        text = "TLS error"
+    return f"{text}{host}"
+
+
 def client_transport(api_client: client.ApiClient, timeout: float) -> Transport:
     """A Transport that sends GET requests through the official client."""
     def get(path: str, query: list[tuple[str, str]], accept: str) -> dict[str, Any]:
@@ -164,7 +185,7 @@ def client_transport(api_client: client.ApiClient, timeout: float) -> Transport:
                                            _request_timeout=timeout)
             response.read()
         except urllib3.exceptions.HTTPError as e:
-            raise ApiException(status=0, reason=f"{type(e).__name__}: {e}") from e
+            raise ApiException(status=0, reason=transport_reason(e)) from e
         data = api_client.response_deserialize(response, {"200": "object"}).data
         return cast(dict[str, Any], data)
     return get
@@ -211,8 +232,16 @@ class Cluster:
         """A Cluster using the configuration loaded by load_config()."""
         cfg = client.Configuration.get_default_copy()
         cfg.connection_pool_maxsize = max(cfg.connection_pool_maxsize or 0, workers * 2)
+        # urllib3 retries three times by default, so a dead API server took
+        # four timeouts per request. One retry covers a dropped connection.
+        cfg.retries = 1
         return cls(client_transport(client.ApiClient(cfg), timeout),
                    backend=backend, workers=workers)
+
+    @property
+    def transport_error(self) -> ApiException | None:
+        """The first timeout or connection error, if any request had one."""
+        return self._transport_error
 
     # -- requests ----------------------------------------------------------
 
@@ -220,7 +249,7 @@ class Cluster:
             accept: str = _ACCEPT_JSON) -> dict[str, Any]:
         """One GET request. Raises RequestError (an ApiException) on failure."""
         if self._transport_error is not None:
-            raise RequestError(0, f"{reason(self._transport_error)} (earlier request)", path)
+            raise RequestError(0, reason(self._transport_error), path)
         try:
             return self._transport(path, query or [], accept)
         except ApiException as e:

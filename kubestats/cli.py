@@ -290,6 +290,13 @@ def _probe_ignore(names: list[str] | None) -> set[str]:
     return {n for n in names if n}
 
 
+def _require_reachable(cluster: Cluster) -> None:
+    """Abort when the API server stopped answering: a report of '?' helps nobody."""
+    if (e := cluster.transport_error) is not None:
+        err_console.print(f"[red]Cannot reach the API server:[/red] {error_reason(e)}")
+        raise typer.Exit(EXIT_ERROR)
+
+
 def _finish_with_errors(*sources: Iterable[_HasErrors]) -> None:
     """List every value that could not be fetched and exit with EXIT_PARTIAL if any."""
     errors = [e for source in sources for s in source for e in s.error_rows()]
@@ -341,6 +348,7 @@ def crds_command(
     with err_console.status("Collecting CRD statistics…"):
         all_stats = crd_report.get_crd_stats(
             cluster, selection.names, search=search, group_filter=group)
+    _require_reachable(cluster)
     stats = crd_report.visible(all_stats, include_empty)
 
     if output == OutputFormat.table:
@@ -387,6 +395,7 @@ def adoption_command(
     with err_console.status("Collecting adoption metrics…"):
         stats = adoption.get_adoption_stats(
             cluster, selection.names, probe_ignore=_probe_ignore(probe_ignore))
+    _require_reachable(cluster)
 
     out.report("adoption", stats,
                table=lambda: output_table.render_adoption(stats),
@@ -436,6 +445,7 @@ def istio_command(
     if external:
         with err_console.status("Collecting ServiceEntries…"):
             entries = istio.get_service_entries(cluster, selection.names)
+    _require_reachable(cluster)
 
     if output == OutputFormat.json:
         # One document: all Istio stats under "istio", whatever the view flags.
@@ -542,13 +552,14 @@ def run_all(
     total_ns = len(selection.namespaces)
 
     err_console.print(Panel(
-        f"[bold]{_state.tool.value} analytics[/bold] — all reports\n"
+        f"[bold]kubestats[/bold] ({_state.tool.value}): all reports\n"
         f"Namespaces: [cyan]{total_ns}[/cyan]{_excluded_note(selection)}  "
         f"Output: [cyan]{output.value}[/cyan]"
         + (f"  Dir: [cyan]{output_dir}[/cyan]" if output_dir else ""),
         expand=False,
     ))
     report = _collect_all(cluster, selection, _probe_ignore(probe_ignore), mesh_root_namespace)
+    _require_reachable(cluster)
 
     if output == OutputFormat.table:
         _table_all(report, total_ns, breakdown)

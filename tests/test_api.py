@@ -53,9 +53,10 @@ class TestErrors:
         c = cluster(server)
         with pytest.raises(ApiException):
             c.list(WIDGETS, "v2")
-        with pytest.raises(ApiException, match="earlier request"):
+        with pytest.raises(ApiException, match="ReadTimeoutError"):
             c.list(GVR("other.io", ("v1",), "things"), "v1")
         assert len(server.requests) == 1
+        assert c.transport_error is not None
 
     def test_reason_texts(self) -> None:
         assert api.reason(ApiException(status=403, reason="Forbidden")) == "403 Forbidden"

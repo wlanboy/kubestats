@@ -12,6 +12,7 @@ from enum import Enum
 from typing import Any
 
 from .models import CRDStat, IstioNamespaceStat
+from .summary import Figure
 
 
 def _plain(obj: Any) -> Any:
@@ -21,6 +22,8 @@ def _plain(obj: Any) -> Any:
         if isinstance(obj, IstioNamespaceStat):
             data["injection_enabled"] = obj.injection_enabled
             data["coverage_pct"] = obj.coverage_pct
+        if isinstance(obj, Figure):
+            data["pct"] = obj.pct
         if isinstance(obj, CRDStat):
             data["total_instances"] = obj.total_instances
             data["namespace_count"] = obj.namespace_count
