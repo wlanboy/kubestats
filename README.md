@@ -1,28 +1,31 @@
 # kubestats
 
-kubestats is a command-line tool that gathers statistics about Kubernetes and OpenShift cluster resources and shows them per namespace. It reports CRD adoption, the adoption of platform capabilities such as resource limits, probes and GitOps tooling, and Istio service mesh coverage.
+kubestats is a command-line tool that gathers statistics about Kubernetes and OpenShift cluster resources and shows them per namespace. It reports CRD adoption, workload hygiene (requests, limits, probes, disruption budgets, autoscaling), platform guardrails, GitOps coverage and Istio service mesh coverage, with a cluster summary on top.
 
 kubestats supports both `kubectl` (standard Kubernetes) and `oc` (OpenShift) backends via the global `--tool` flag. It talks to the Kubernetes API through the official Python client and does not call the `kubectl` or `oc` binaries.
 
-The full command reference with all options, output columns and CSV formats is in [commands.md](commands.md).
+The full command reference with all options, output columns, formats and exit codes is in [commands.md](commands.md).
 
 ## Overview
 
 | Command | Report |
 | --- | --- |
-| `analytics crds` | Instances of each CRD and the share of namespaces that use it |
-| `analytics adoption` | Per-namespace counts for limits, probes, NetworkPolicies, quotas, workloads, autoscalers, Flux and ArgoCD |
-| `analytics istio` | Istio enrollment, traffic policies, security policies and ServiceEntries per namespace |
-| `analytics all` | All reports in one run, as tables or as one CSV file per report |
+| `kubestats crds` | Instances of each CRD and the share of namespaces that use it |
+| `kubestats adoption` | Per-namespace workloads, requests and limits, probes, PDB coverage, autoscalers, NetworkPolicies, quotas, Ingress and Gateway API, Flux and Argo CD |
+| `kubestats istio` | Istio enrollment, traffic resources, security policies and ServiceEntries per namespace |
+| `kubestats all` | Cluster summary and all reports in one run |
+| `kubestats doctor` | Checks whether the current user may read everything the reports need |
 
-Every command supports `--namespace`, `--output table|csv` and `--output-dir`.
+The command used to be called `analytics`; that name still works as an alias.
+
+Every report command supports `--namespace`, `--exclude`, `--selector`, `--include-system`, `--output table|csv|json` and `--output-dir`. kubestats skips the system namespaces `kube-*`, `openshift` and `openshift-*` unless `--include-system` is set.
 
 Design goals:
 
 - Read-only. kubestats only reads from the Kubernetes or OpenShift API and never changes the cluster.
-- No cluster-side components. kubestats runs on the client and only needs kubeconfig access.
-- Per namespace by default. Every view shows one row per namespace, and cluster-wide rollups come on top.
-- Graceful degradation. Missing CRDs (Istio, Flux, ArgoCD or OpenShift extensions not installed) count as 0 and do not crash the tool.
+- No cluster-side components. kubestats runs on the client and only needs kubeconfig access. [deploy/rbac.yaml](deploy/rbac.yaml) contains a read-only ClusterRole with the permissions it needs.
+- Per namespace by default. Every table shows one row per namespace and a `TOTAL` row; `all` starts with a cluster summary.
+- Unknown is not zero. Resource types that are not installed count as 0. Values kubestats could not read show as `?`, as an empty CSV cell or as JSON `null`. kubestats lists them with the reason on stderr and exits with code 2.
 - One codebase for both backends. `kubectl` and `oc` use the same collection logic. The backend flag only changes which API kubestats uses to list namespaces and whether it queries OpenShift-specific resources.
 
 ## Requirements
@@ -36,23 +39,23 @@ Design goals:
 
 ### Global install (recommended)
 
-Build a wheel and install `analytics` as a system-wide command:
+Build a wheel and install `kubestats` as a system-wide command:
 
 ```bash
 uv build
-uv tool install dist/kubestats-0.1.0-py3-none-any.whl
+uv tool install dist/kubestats-*.whl
 
 # the command is now available everywhere
-analytics --help
-analytics adoption
-analytics --tool oc crds
+kubestats --help
+kubestats adoption
+kubestats --tool oc crds
 ```
 
 Upgrade after a new build:
 
 ```bash
 uv build
-uv tool install --force dist/kubestats-0.1.0-py3-none-any.whl
+uv tool install --force dist/kubestats-*.whl
 ```
 
 Uninstall:
@@ -70,39 +73,37 @@ uv sync
 This installs all dependencies into a local `.venv` and makes the tool available via `uv run`:
 
 ```bash
-uv run analytics --help
-uv run analytics --tool oc adoption
+uv run kubestats --help
+uv run main.py --help   # same, from the source checkout
 ```
 
-### Building the wheel
+To test a built wheel before installing it:
 
 ```bash
-uv build
-# creates:
-#   dist/kubestats-0.1.0-py3-none-any.whl
-#   dist/kubestats-0.1.0.tar.gz
-```
-
-To test the wheel before installing:
-
-```bash
-uv run --with dist/kubestats-0.1.0-py3-none-any.whl analytics --help
+uv run --with dist/kubestats-*.whl kubestats --help
 ```
 
 ## Quickstart
 
 ```bash
-# Platform adoption per namespace
-uv run analytics adoption
+# Cluster summary and all reports
+uv run kubestats all
+
+# Workload hygiene and platform features per namespace
+uv run kubestats adoption
 
 # CRD adoption, with the per-namespace instance matrix
-uv run analytics crds --breakdown
+uv run kubestats crds --breakdown
 
 # Istio enrollment for one namespace
-uv run analytics istio --namespace team-alpha
+uv run kubestats istio --namespace team-alpha
 
-# All reports as CSV files
-uv run analytics all --output csv --output-dir ./reports/
+# All reports as CSV files, or as one JSON document
+uv run kubestats all --output csv --output-dir ./reports/
+uv run kubestats all --output json > report.json
+
+# Which permissions are missing?
+uv run kubestats doctor
 ```
 
 ## Backend: `kubectl` vs `oc`
@@ -116,23 +117,18 @@ uv run analytics all --output csv --output-dir ./reports/
 | Config and auth | `~/.kube/config` | `~/.kube/config` (populated by `oc login`) |
 | CRD, Istio and Flux data | full | full (identical API) |
 
-OpenShift clusters expose the full Kubernetes API in addition to their own extensions, so all reports (CRDs, Istio, Flux, ArgoCD and the rest) work unchanged in `oc` mode. The extra columns appear automatically when there is OpenShift-specific data.
-
-```bash
-# Kubernetes cluster
-uv run analytics adoption
-
-# OpenShift cluster
-uv run analytics --tool oc adoption
-```
+OpenShift clusters expose the full Kubernetes API in addition to their own extensions, so all reports work unchanged in `oc` mode. The extra columns appear automatically when there is OpenShift-specific data.
 
 ## Global options
 
 ```text
---tool, -t    [kubectl|oc]   CLI backend to use (default: kubectl)
---kubeconfig  PATH           Path to kubeconfig file (default: ~/.kube/config, or $KUBECONFIG)
---context     TEXT           Kubeconfig context to activate (default: current context)
---version, -V                Print version and exit
+--tool, -t         [kubectl|oc]  CLI backend to use (default: kubectl)
+--kubeconfig       PATH          Path to kubeconfig file (default: ~/.kube/config, or $KUBECONFIG)
+--context          TEXT          Kubeconfig context to activate (default: current context)
+--request-timeout  SECONDS       Timeout per API request (default: 30)
+--workers          N             Parallel API requests (default: 8)
+--verbose, -v                    Log debug messages (fallbacks, API versions) to stderr
+--version, -V                    Print version and exit
 ```
 
 Without `--kubeconfig`, `$KUBECONFIG` and `--context`, kubestats first tries the in-cluster configuration of a service account and then `~/.kube/config`.
@@ -140,23 +136,10 @@ Without `--kubeconfig`, `$KUBECONFIG` and `--context`, kubestats first tries the
 All global flags must come before the sub-command:
 
 ```bash
-# Switch to OpenShift backend
-uv run analytics --tool oc adoption
-
-# Use a specific kubeconfig file
-uv run analytics --kubeconfig ~/configs/prod.yaml crds
-
-# Use $KUBECONFIG environment variable
-KUBECONFIG=~/configs/prod.yaml uv run analytics crds
-
-# Activate a named context from your kubeconfig
-uv run analytics --context staging-eu-west adoption
-
-# Combine: explicit file + context
-uv run analytics --kubeconfig ~/configs/all.yaml --context prod-us-east all
-
-# Print version
-uv run analytics --version
+uv run kubestats --tool oc adoption
+uv run kubestats --kubeconfig ~/configs/prod.yaml crds
+uv run kubestats --context staging-eu-west adoption
+uv run kubestats --request-timeout 10 --workers 4 all
 ```
 
 ## Development
@@ -165,18 +148,19 @@ uv run analytics --version
 # install including dev dependencies (pyright, ruff, pytest)
 uv sync
 
-# type checking
 uv run pyright
-
-# linting
 uv run ruff check
-
-# tests
 uv run pytest
+```
 
-# run
-uv run analytics --help
-uv run analytics --tool oc adoption
+The unit tests run against a fake API server (`tests/fakes.py`) and need no cluster. The integration tests in `tests/integration/` run against the current kubeconfig context:
+
+```bash
+kubectl apply -f tests/integration/fixtures.yaml
+kubectl -n ks-fixture wait --for=condition=complete job/once --timeout=120s
+kubectl -n ks-fixture rollout status deploy/web --timeout=120s
+KUBESTATS_INTEGRATION=1 uv run pytest -m integration
+kubectl delete namespace ks-fixture
 ```
 
 The CI workflow in `.github/workflows/ci.yml` runs `uv sync --frozen`, `ruff check`, `pyright` and `pytest` on every push and pull request to `main`.

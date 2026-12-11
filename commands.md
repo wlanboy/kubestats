@@ -1,197 +1,167 @@
 # kubestats command reference
 
-This page documents every `analytics` command with its options, output columns and example output. It also explains the CSV output, how kubestats treats values it could not fetch, and how it sends requests to the API server.
+This page documents every `kubestats` command with its options, output columns and example output. It also explains the output formats, exit codes, how kubestats treats values it could not fetch, and how it sends requests to the API server.
+
+The command used to be called `analytics`. That name still works as an alias.
 
 ## Command overview
 
 | Command | Report |
 | --- | --- |
-| `analytics crds` | Instances of each CRD and the share of namespaces that use it |
-| `analytics adoption` | Per-namespace counts for platform capabilities such as limits, probes, NetworkPolicies and GitOps resources |
-| `analytics istio` | Istio enrollment, traffic policies, security policies and ServiceEntries per namespace |
-| `analytics all` | All of the above in one run |
+| `kubestats crds` | Instances of each CRD and the share of namespaces that use it |
+| `kubestats adoption` | Per-namespace workloads, workload hygiene (requests, limits, probes, PDBs, autoscaling), guardrails, traffic resources and GitOps |
+| `kubestats istio` | Istio enrollment, traffic resources, security policies and ServiceEntries per namespace |
+| `kubestats all` | A cluster summary followed by all of the above |
+| `kubestats doctor` | Checks whether the current user may list every resource the reports read |
 
-Global options (`--tool`, `--kubeconfig`, `--context`, `--version`) go before the command. The [README](README.md#global-options) describes them.
+Global options go before the command. The [README](README.md#global-options) describes them.
 
-## Options shared by all commands
+## Options shared by the report commands
 
 | Option | Description |
 | --- | --- |
-| `--namespace`, `-n NS` | Evaluate only this namespace. |
-| `--output`, `-o [table\|csv]` | Output format, `table` by default. |
-| `--output-dir DIR` | Write CSV files to this directory instead of stdout. kubestats creates the directory if it does not exist. |
+| `--namespace`, `-n NS` | Evaluate only this namespace. Disables the namespace filters below. |
+| `--exclude`, `-x PATTERN` | Skip namespaces whose name matches the glob pattern, for example `'team-*-dev'`. Repeatable. |
+| `--selector`, `-l SELECTOR` | Only namespaces matching this label selector, for example `team=payments`. The API server evaluates it. |
+| `--include-system` | Also report the system namespaces `kube-*`, `openshift` and `openshift-*`, which kubestats skips by default. |
+| `--output`, `-o [table\|csv\|json]` | Output format, `table` by default. |
+| `--output-dir DIR` | Write CSV or JSON files to this directory instead of stdout. kubestats creates the directory if it does not exist. |
 
-With `--namespace`, kubestats reads only that one namespace and does not list all namespaces. Users without the right to list namespaces cluster-wide can still run reports this way. In `oc` mode kubestats reads the OpenShift Project first and falls back to the Namespace. If the namespace does not exist, kubestats prints `Namespace not found: <name>` and exits with code 1 before it collects any data. If reading the namespace fails for another reason, kubestats logs a warning and continues without the namespace labels.
+With `--namespace`, kubestats reads only that one namespace and does not list all namespaces. Users without the right to list namespaces cluster-wide can still run reports this way. In `oc` mode kubestats reads the OpenShift Project first and falls back to the Namespace. If the namespace does not exist, kubestats prints `Namespace not found: <name>` and exits with code 1 before it collects any data.
 
-`--output-dir` only applies to CSV output. With `--output table`, kubestats prints the tables to the terminal and ignores the directory.
+System namespaces hold cluster components (DNS, kube-proxy, OpenShift operators) that would lower every quota. `--include-system` brings them back, `--exclude` removes more. The `all` header shows how many namespaces the filters excluded, and the JSON metadata lists them.
 
-## `analytics crds`
+`--output-dir` only applies to CSV and JSON. With `--output table`, kubestats prints a warning and ignores the directory.
 
-This command shows the CRD adoption rate, that is how many instances of each CRD exist and in how many namespaces.
+## `kubestats crds`
+
+This command shows how many instances of each CRD exist and in how many namespaces.
 
 ```bash
-uv run analytics crds [--namespace NS] [--breakdown] [--search TEXT] [--group GROUP]
-                      [--all] [--output table|csv] [--output-dir DIR]
+kubestats crds [--breakdown] [--search TEXT] [--group GROUP] [--all] [shared options]
 ```
 
 | Option | Description |
 | --- | --- |
-| `--breakdown` | Also show the instance count per namespace and CRD. Table output only. With `--output csv`, kubestats prints a warning and ignores the option. |
+| `--breakdown` | Also show the instance count per namespace and CRD. Table output only. |
 | `--search`, `-s TEXT` | Keep only CRDs whose name, kind or group contains `TEXT` (case-insensitive substring). |
 | `--group`, `-g GROUP` | Keep only CRDs whose API group contains `GROUP` (case-insensitive substring), for example `cert-manager.io`. |
 | `--all` | Include CRDs with zero instances, that is CRDs that are installed but unused. |
 
-Output (`--output table`):
-
 ```text
-                 Custom Resource Adoption
- CRD                                         NAMESPACES  INSTANCES  ADOPTION
- helmreleases.helm.toolkit.fluxcd.io        19 / 24      91         79%
- certificates.cert-manager.io               12 / 24      42         50%
- kustomizations.kustomize.toolkit.fluxcd.io 14 / 24      34         58%
- issuers.cert-manager.io                     8 / 24      18         33%
- backupschedules.velero.io                   2 / 24       5          8%
+                          Custom Resource Adoption
+ CRD                                         SCOPE       NAMESPACES  INSTANCES  ADOPTION
+ ───────────────────────────────────────────────────────────────────────────────────────
+ helmreleases.helm.toolkit.fluxcd.io         namespaced     19 / 24         91       79%
+ certificates.cert-manager.io                namespaced     12 / 24         42       50%
+ clusterissuers.cert-manager.io              cluster            n/a          3       n/a
+ backupschedules.velero.io                   namespaced      2 / 24          5        8%
 ```
 
-kubestats sorts the table by the number of instances, highest first. It shows only CRDs with at least one instance, unless `--all` is set. A CRD whose count kubestats could not fetch in some namespace also stays in the list (see [Values that could not be fetched](#values-that-could-not-be-fetched)).
+kubestats sorts the table by the number of instances, highest first. It shows only CRDs with at least one instance, unless `--all` is set. A CRD whose count kubestats could not fetch in some namespace also stays in the list (see [Values that could not be fetched](#values-that-could-not-be-fetched)). Without any CRD instance, kubestats prints a hint with the number of installed but unused CRDs instead of an empty table.
 
-kubestats lists the instances of each CRD through its storage version. kubestats counts cluster-scoped CRDs cluster-wide under the key `(cluster)`, which counts as one namespace in the `NAMESPACES` and `ADOPTION` columns. `ADOPTION` is the share of evaluated namespaces with at least one instance, rounded down to a whole percent in the table.
+kubestats counts the instances of each CRD through its storage version, or through the first served version if the storage version is not served. It only requests object metadata (`PartialObjectMetadataList`), which keeps the transfer small for large custom resources.
 
-With `--breakdown`, a second table shows the raw instance count per namespace and CRD. Each column header shows the CRD kind with its API group below it. The rows are the namespaces that have at least one instance or a fetch error, sorted by name. The example is shortened to three CRDs:
+Cluster-scoped CRDs do not live in a namespace. Their `NAMESPACES` and `ADOPTION` columns show `n/a`, and `INSTANCES` counts all instances in the cluster. `ADOPTION` is the share of evaluated namespaces with at least one instance, rounded down to a whole percent in the table.
 
-```text
-                    CRD Instances per Namespace
- NAMESPACE    HelmRelease             Certificate      BackupSchedule
-              helm.toolkit.fluxcd.io  cert-manager.io  velero.io
- platform     12                      8                4
- team-alpha   5                       3                1
- team-beta    2                       0                0
-```
+With `--breakdown`, a second table shows the instance count per namespace and CRD. Each column header shows the CRD kind with its API group below it. The rows are the namespaces with at least one instance or a fetch error, plus `(cluster)` for cluster-scoped CRDs.
 
-CSV columns: `name`, `group`, `kind`, `plural`, `namespaced`, `namespace_count`, `total_namespaces`, `total_instances`, `adoption_pct` (rounded to one decimal place), `fetch_errors`.
-
-Examples:
+CSV columns: `name`, `group`, `kind`, `plural`, `version`, `namespaced`, `namespace_count`, `total_namespaces`, `total_instances`, `adoption_pct` (one decimal place), `fetch_errors`. For cluster-scoped CRDs `namespace_count` and `adoption_pct` are empty.
 
 ```bash
-# All namespaces, table output
-uv run analytics crds
-
-# Limit to one namespace
-uv run analytics crds --namespace platform
-
-# Show per-namespace instance matrix below the summary table
-uv run analytics crds --breakdown
-
-# Filter by CRD name, kind, or group (case-insensitive substring)
-uv run analytics crds --search certificate
-uv run analytics crds -s helmrelease
-
-# Filter by API group (substring, so fluxcd.io matches all Flux groups)
-uv run analytics crds --group cert-manager.io
-uv run analytics crds -g fluxcd.io
-
-# Include CRDs with zero instances (installed but unused)
-uv run analytics crds --all
-
-# Combine filters with breakdown
-uv run analytics crds --group istio.io --breakdown --namespace team-alpha
-
-# Export as CSV
-uv run analytics crds --output csv > crds.csv
-
-# OpenShift, same flags, uses Projects as namespace source
-uv run analytics --tool oc crds --breakdown
+kubestats crds --search certificate
+kubestats crds -g fluxcd.io --breakdown
+kubestats crds --all
+kubestats crds -o csv > crds.csv
 ```
 
-## `analytics adoption`
+## `kubestats adoption`
 
-This command shows per-namespace adoption metrics as raw counts for key platform capabilities.
+This command shows per-namespace adoption metrics in four tables for workloads, workload hygiene, guardrails and traffic, and GitOps. Each table ends with a `TOTAL` row over all evaluated namespaces.
 
 ```bash
-uv run analytics adoption [--namespace NS] [--probe-ignore NAME]...
-                          [--output table|csv] [--output-dir DIR]
+kubestats adoption [--probe-ignore NAME]... [shared options]
 ```
 
 | Option | Description |
 | --- | --- |
 | `--probe-ignore NAME` | Container name to skip in the `PROBES` check. The option is repeatable and replaces the default `istio-proxy`. `--probe-ignore ""` checks every container. |
 
-Standard output (`kubectl`):
-
 ```text
-             Adoption Rate per Namespace
- NAMESPACE    PODS  LIMITS  PROBES  NETPOL  QUOTA  LIMITRANGE  DEPLOYS  STS  INGRESS  PVC  SA  PDB  HPA  VPA  FLUX  ARGO
- team-alpha   8     8/8     6/8     yes     yes    no          3        1    2        4    3   1    1    0    5     0
- team-beta    5     2/5     0/5     no      no     no          2        0    1        0    1   0    0    0    2     0
- platform     14    14/14   14/14   yes     yes    yes         7        2    4        9    6   4    3    1    12    0
+                Workloads per Namespace
+ NAMESPACE   PODS  DEPLOY  STS  DS  CRON  JOBS  PVC  SA
+ ──────────────────────────────────────────────────────
+ team-alpha     8       3    1   0     1     2    4   3
+ team-beta      5       2    0   0     0     0    0   1
+ ──────────────────────────────────────────────────────
+ TOTAL         13       5    1   0     1     2    4   4
+
+                   Workload Hygiene per Namespace
+ NAMESPACE   REQUESTS  MEM-LIM  CPU-LIM  PROBES  PDB  HPA  KEDA  VPA
+ ───────────────────────────────────────────────────────────────────
+ team-alpha       8/8      8/8      2/8     6/7  2/2    1     0    0
+ team-beta        2/5      2/5      0/5     0/5  0/1    0     0    0
+ ───────────────────────────────────────────────────────────────────
+ TOTAL          10/13    10/13     2/13    6/12  2/3    1     0    0
+
+               Guardrails and Traffic per Namespace
+ NAMESPACE   NETPOL  QUOTA  LIMITRANGE  INGRESS  GATEWAY  GW-ROUTES
+ ──────────────────────────────────────────────────────────────────
+ team-alpha   yes     yes       no            2        0          1
+ team-beta    no      no        no            1        0          0
+ ──────────────────────────────────────────────────────────────────
+ TOTAL        1/2     1/2       0/2           3        0          1
+
+       GitOps per Namespace
+ NAMESPACE   FLUX  ARGO  MANAGED
+ ───────────────────────────────
+ team-alpha     5     0      4/4
+ team-beta      0     1      1/2
+ ───────────────────────────────
+ TOTAL          5     1      5/6
 ```
 
-OpenShift output (`--tool oc`) with the two extra columns:
-
-```text
-             Adoption Rate per Namespace
- NAMESPACE    PODS  LIMITS  PROBES  NETPOL  QUOTA  LIMITRANGE  DEPLOYS  STS  INGRESS  PVC  SA  PDB  HPA  VPA  FLUX  ARGO  ROUTES  DC
- team-alpha   8     8/8     6/8     yes     yes    no          3        1    2        4    3   1    1    0    5     0     2       1
- team-beta    5     2/5     0/5     no      no     no          2        0    1        0    1   0    0    0    2     0     1       0
- platform     14    14/14   14/14   yes     yes    yes         7        2    4        9    6   4    3    1    12    0     8       3
-```
-
-The `ROUTES` and `DC` columns only appear when at least one namespace has data. kubestats queries Routes and DeploymentConfigs only in `oc` mode, so the columns stay hidden on plain Kubernetes clusters.
+In `oc` mode a `DC` column (DeploymentConfigs) joins the workloads table and a `ROUTES` column the guardrails table, as soon as one namespace has data.
 
 | Column | Source |
 | --- | --- |
-| `PODS` | count of Pods in the namespace |
-| `LIMITS` | pods in which every container sets both a CPU and a memory limit (`pods_with_limits / pod_count`) |
-| `PROBES` | pods in which every container has both a liveness and a readiness probe (`pods_with_probes / pod_count`). The check skips injected sidecars, by default `istio-proxy`, which has a readiness probe but no liveness probe. A pod that consists only of skipped containers counts as a pod without probes. `--probe-ignore NAME` (repeatable) replaces the list of skipped containers, `--probe-ignore ""` checks every container. |
-| `NETPOL` | at least one `NetworkPolicy` in the namespace |
-| `QUOTA` | at least one `ResourceQuota` in the namespace |
-| `LIMITRANGE` | at least one `LimitRange` in the namespace |
-| `DEPLOYS` | count of `Deployments` |
-| `STS` | count of `StatefulSets` |
-| `INGRESS` | count of `Ingress` resources |
-| `PVC` | count of `PersistentVolumeClaims` in the namespace |
-| `SA` | count of `ServiceAccounts` in the namespace (includes the default one) |
-| `PDB` | count of `PodDisruptionBudgets` |
-| `HPA` | count of Deployments that a `HorizontalPodAutoscaler` targets by name |
-| `VPA` | count of `VerticalPodAutoscalers` (`autoscaling.k8s.io/v1`) |
-| `FLUX` | sum of `HelmReleases` and `Kustomizations`. kubestats tries the API versions `v2`, `v2beta2`, `v2beta1` (HelmRelease) and `v1`, `v1beta2`, `v1beta1` (Kustomization) in this order and uses the first one the cluster serves. |
-| `ARGO` | count of ArgoCD `Applications` (`argoproj.io/v1alpha1`) |
-| `ROUTES` | count of OpenShift `Routes` (`route.openshift.io/v1`), `oc` mode only |
-| `DC` | count of `DeploymentConfigs` (`apps.openshift.io/v1`), `oc` mode only |
+| `PODS` | Pods that are not finished, that is not in phase `Succeeded` or `Failed`. kubestats filters on the server with a field selector. All pod columns use this base. |
+| `DEPLOY`, `STS`, `DS`, `CRON`, `JOBS` | Count of Deployments, StatefulSets, DaemonSets, CronJobs and Jobs |
+| `PVC`, `SA` | Count of PersistentVolumeClaims and ServiceAccounts (including the default one) |
+| `REQUESTS` | Pods in which every container requests CPU and memory |
+| `MEM-LIM` | Pods in which every container sets a memory limit |
+| `CPU-LIM` | Pods in which every container sets a CPU limit. Many platforms leave CPU limits out on purpose to avoid CFS throttling, so this column is for information. |
+| `PROBES` | Pods in which every checked container has a liveness and a readiness probe, out of the pods the check applies to. The check skips injected sidecars (default `istio-proxy`, see `--probe-ignore`). Pods of Jobs and pods that consist only of skipped containers, such as Istio gateways, are exempt and not part of the base. |
+| `PDB` | Deployments and StatefulSets with more than one replica that a PodDisruptionBudget selects, out of all such workloads. kubestats matches the PDB selector (`matchLabels` and `matchExpressions`) against the pod template labels. |
+| `HPA` | Deployments and StatefulSets that a HorizontalPodAutoscaler targets, matched by kind and name. HPAs that KEDA creates count as well. |
+| `KEDA` | Count of KEDA `ScaledObjects` (`keda.sh/v1alpha1`) |
+| `VPA` | Count of `VerticalPodAutoscalers` (`autoscaling.k8s.io/v1`) |
+| `NETPOL`, `QUOTA`, `LIMITRANGE` | At least one NetworkPolicy, ResourceQuota or LimitRange in the namespace. The `TOTAL` row shows how many namespaces have one. |
+| `INGRESS` | Count of Ingress resources |
+| `GATEWAY`, `GW-ROUTES` | Gateway API: count of `Gateways`, and of `HTTPRoutes` plus `GRPCRoutes` (`gateway.networking.k8s.io`) |
+| `FLUX` | HelmReleases and Kustomizations that deploy into the namespace: their `spec.targetNamespace`, otherwise their own namespace. API versions tried: `v2`, `v2beta2`, `v2beta1` (HelmRelease), `v1`, `v1beta2`, `v1beta1` (Kustomization). |
+| `ARGO` | Argo CD Applications that deploy into the namespace (`spec.destination.namespace`, otherwise their own namespace) |
+| `MANAGED` | Deployments, StatefulSets and DaemonSets that Flux or Argo CD manages, out of all of them. kubestats recognises them by the labels `argocd.argoproj.io/instance`, `kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name` or the annotation `argocd.argoproj.io/tracking-id`. Plain Helm releases do not count. |
+| `ROUTES`, `DC` | Count of OpenShift Routes and DeploymentConfigs, `oc` mode only |
 
-CSV columns: `namespace`, `pod_count`, `pods_with_limits`, `pods_with_probes`, `has_network_policy`, `has_resource_quota`, `has_limit_range`, `deployment_count`, `statefulset_count`, `ingress_count`, `pvc_count`, `serviceaccount_count`, `pdb_count`, `hpa_count`, `vpa_count`, `flux_resources`, `argocd_resources`, `route_count`, `deploymentconfig_count`. The CSV always contains `route_count` and `deploymentconfig_count`. In `kubectl` mode both are `0`.
+`FLUX` and `ARGO` count where the GitOps objects deploy to, so the Application in namespace `argocd` that deploys `team-alpha` counts for `team-alpha`. `MANAGED` is the more reliable figure, because a Kustomization without `targetNamespace` can deploy into several namespaces.
 
-Examples:
+CSV columns: `namespace`, `pod_count`, `pods_with_requests`, `pods_with_memory_limit`, `pods_with_cpu_limit`, `probe_pod_count`, `pods_with_probes`, `has_network_policy`, `has_resource_quota`, `has_limit_range`, `deployment_count`, `statefulset_count`, `daemonset_count`, `cronjob_count`, `job_count`, `pvc_count`, `serviceaccount_count`, `pdb_count`, `replicated_workloads`, `pdb_covered_workloads`, `hpa_count`, `keda_count`, `vpa_count`, `ingress_count`, `gateway_count`, `gateway_route_count`, `flux_resources`, `argocd_resources`, `workload_count`, `gitops_workloads`, `route_count`, `deploymentconfig_count`, `fetch_errors`. In `kubectl` mode `route_count` and `deploymentconfig_count` are `0`.
 
 ```bash
-# All namespaces
-uv run analytics adoption
-
-# Limit to one namespace
-uv run analytics adoption --namespace team-alpha
-uv run analytics adoption -n platform
-
-# Export as CSV to stdout
-uv run analytics adoption --output csv > adoption.csv
-
-# Write output to a directory (file: adoption.csv)
-uv run analytics adoption --output csv --output-dir ./out/
-
-# OpenShift, includes ROUTES and DC columns
-uv run analytics --tool oc adoption
-
-# OpenShift, single namespace, CSV export
-uv run analytics --tool oc adoption --namespace team-alpha --output csv > adoption.csv
+kubestats adoption
+kubestats adoption -n team-alpha
+kubestats adoption --exclude 'istio-*' --selector env=prod
+kubestats adoption -o csv --output-dir ./out/
+kubestats --tool oc adoption
 ```
 
-## `analytics istio`
+## `kubestats istio`
 
-This command shows Istio service mesh usage. Without flags it shows the namespace enrollment. The flags `--traffic`, `--external` and `--policies` select other views and can be combined. As soon as one of them is set, the enrollment view is no longer shown.
+This command shows Istio service mesh usage. Without flags it shows the namespace enrollment. The flags `--traffic`, `--external` and `--policies` select other views and can be combined. As soon as one of them is set, the enrollment view is no longer shown. With `-o json`, kubestats writes all Istio values regardless of the view flags.
 
 ```bash
-uv run analytics istio [--traffic] [--external] [--policies]
-                [--namespace NS] [--mesh-root-namespace NS]
-                [--output table|csv] [--output-dir DIR]
+kubestats istio [--traffic] [--external] [--policies] [--mesh-root-namespace NS] [shared options]
 ```
 
 | Option | Description |
@@ -201,43 +171,49 @@ uv run analytics istio [--traffic] [--external] [--policies]
 | `--policies` | Show security policies per namespace. |
 | `--mesh-root-namespace NS` | Istio root namespace whose PeerAuthentication applies mesh-wide. Default: `istio-system`. |
 
-kubestats prints the selected views in the order enrollment, traffic, policies, external.
-
 ### Enrollment (default)
 
 ```text
-           Istio Namespace Enrollment
- NAMESPACE    INJECTION  SIDECARS  PODS  COVERAGE
- team-alpha   sidecar     8         8     100%
- team-beta    none        0         5       0%
- platform     rev=stable  12        14     85%
- legacy       disabled    0         3       0%
+                      Istio Namespace Enrollment
+ NAMESPACE      INJECTION   PODS  ELIG  SIDECAR  MESH%  MISSING  OPT-OUT  GW  PROXY
+ ──────────────────────────────────────────────────────────────────────────────────
+ team-alpha      sidecar       8     8        8   100%        0        0   0  1.32.1
+ team-beta        none         5     5        0     0%        0        0   0
+ platform      rev=stable     14    12       10    83%        1        1   2  1.31.0, 1.32.1
+ istio-ingress    none         2     0        0    n/a        0        0   2  1.32.1
+ ──────────────────────────────────────────────────────────────────────────────────
+ TOTAL             2/4        29    25       18    72%        1        1   4  1.31.0, 1.32.1
 ```
 
 - `INJECTION` shows how the namespace joins the mesh. kubestats reads the namespace labels in Istio's order of precedence, which gives `disabled` (`istio-injection=disabled`), `sidecar` (`istio-injection=enabled`), `rev=<revision>` (`istio.io/rev`), `ambient` (`istio.io/dataplane-mode=ambient`), otherwise `none`.
-- `SIDECARS` counts pods with an `istio-proxy` container, in `containers` or in `initContainers` (native sidecars).
-- `AMBIENT` counts pods without a sidecar that the ambient data plane redirects (annotation `ambient.istio.io/redirection=enabled`). The column only appears when there are any.
-- `COVERAGE` is `(sidecars + ambient pods) / pods`, rounded down. A namespace without pods shows `n/a`.
+- `PODS` counts pods that are not finished.
+- `ELIG` counts the pods that can join the mesh. Istio gateways, `hostNetwork` pods and static pods (owned by a Node) are not eligible.
+- `SIDECAR` counts eligible pods with an `istio-proxy` sidecar, in `containers` or in `initContainers` (native sidecars). A gateway also runs `istio-proxy`, but as `proxy router`; kubestats does not count it as a sidecar.
+- `AMBIENT` counts eligible pods without a sidecar that the ambient data plane redirects (annotation `ambient.istio.io/redirection=enabled`).
+- `MESH%` is `(sidecars + ambient pods) / eligible pods`, rounded down. A namespace without eligible pods shows `n/a`.
+- `MISSING` counts eligible pods in a namespace with injection that have neither a sidecar nor ambient redirection and did not opt out. Usually these pods started before the namespace got its label and need a rollout.
+- `OPT-OUT` counts pods with `sidecar.istio.io/inject: "false"` as label or annotation.
+- `GW` counts Istio gateway pods.
+- `PROXY` lists the image tags of the `istio-proxy` containers. More than one version in the `TOTAL` row means some pods still run an old proxy after an upgrade.
 
-CSV columns (`istio.csv`): `namespace`, `injection_enabled`, `injection_mode`, `pod_count`, `sidecar_count`, `ambient_count`, `virtual_services`, `destination_rules`, `gateways`, `service_entries`, `workload_entries`, `peer_authentications`, `authorization_policies`, `mtls_mode`. `injection_enabled` is `False` for the modes `none` and `disabled`.
+The columns `AMBIENT`, `MISSING`, `OPT-OUT`, `GW` and `PROXY` only appear when one namespace has a value. The table caption explains the abbreviations.
+
+CSV columns (`istio.csv`): `namespace`, `injection_enabled`, `injection_mode`, `pod_count`, `mesh_eligible_pods`, `sidecar_count`, `ambient_count`, `coverage_pct`, `gateway_pod_count`, `opt_out_count`, `missing_sidecar_count`, `proxy_versions`, `virtual_services`, `destination_rules`, `gateways`, `service_entries`, `workload_entries`, `sidecars`, `envoy_filters`, `telemetries`, `peer_authentications`, `authorization_policies`, `request_authentications`, `mtls_mode`, `mtls_overrides`, `fetch_errors`.
 
 ### Traffic (`--traffic`)
 
-This view counts VirtualServices, DestinationRules, Gateways, ServiceEntries and WorkloadEntries per namespace:
-
 ```text
-        Istio Traffic Policies per Namespace
- NAMESPACE    VirtualServices  DestinationRules  Gateways  ServiceEntries  WorkloadEntries
- team-alpha   4                2                 0         1               0
- platform     9                6                 2         3               2
- team-beta    0                0                 0         0               0
+                 Istio Traffic Resources per Namespace
+ NAMESPACE    VS  DR  GW  SE  WE  SIDECAR  ENVOYFILTER  TELEMETRY
+ ────────────────────────────────────────────────────────────────
+ team-alpha    4   2   0   1   0        1            0          0
+ platform      9   6   2   3   2        1            1          1
+ VS VirtualService, DR DestinationRule, GW Gateway, SE ServiceEntry, WE WorkloadEntry
 ```
 
-VirtualServices define routing rules (retries, timeouts, traffic splits). A namespace with Deployments but no VirtualServices relies on plain Kubernetes Service routing.
+kubestats tries the Istio API versions `v1`, `v1beta1` and `v1alpha3` in this order and uses the first one the cluster serves. It only requests object metadata for these counts.
 
-kubestats tries the Istio API versions `v1`, `v1beta1` and `v1alpha3` in this order and uses the first one the cluster serves.
-
-CSV columns (`istio-traffic.csv`): `namespace`, `virtual_services`, `destination_rules`, `gateways`, `service_entries`, `workload_entries`.
+CSV columns (`istio-traffic.csv`): `namespace`, `virtual_services`, `destination_rules`, `gateways`, `service_entries`, `workload_entries`, `sidecars`, `envoy_filters`, `telemetries`, `fetch_errors`.
 
 ### External services (`--external`)
 
@@ -245,178 +221,156 @@ This view lists every ServiceEntry, that is every external service registered in
 
 ```text
           Istio External Services (ServiceEntries)
- NAMESPACE  NAME              HOSTS                            RESOLUTION  PORTS
- platform   stripe-api        api.stripe.com                   DNS         443/HTTPS
- platform   internal-pg       postgresql.internal.example.com  DNS         5432/TCP
- team-alpha legacy-erp        legacy-erp.corp                  STATIC      8080/HTTP
+ NAMESPACE  NAME         HOSTS                            RESOLUTION  PORTS
+ platform   stripe-api   api.stripe.com                   DNS         443/HTTPS
+ platform   internal-pg  postgresql.internal.example.com  DNS         5432/TCP
 ```
 
-ServiceEntries register external services such as databases, third-party APIs and legacy systems in the mesh. Traffic from a namespace to an external host without a ServiceEntry bypasses all mesh policies.
-
-A port is shown as `<number>/<protocol>`. Without a protocol, kubestats shows `TCP`. Without a resolution, it shows `NONE`. If kubestats cannot list the ServiceEntries of a namespace, it logs a warning and skips the namespace. These errors do not appear in the fetch error table.
+A port is shown as `<number>/<protocol>`. Without a protocol, kubestats shows `TCP`. Without a resolution, it shows `NONE`. If kubestats cannot list the ServiceEntries of a namespace, the namespace appears in the fetch error table.
 
 CSV columns (`istio-external.csv`): `namespace`, `name`, `hosts`, `resolution`, `ports`. The CSV separates several hosts or ports with `; `.
 
 ### Security policies (`--policies`)
 
-This view counts PeerAuthentications and AuthorizationPolicies per namespace and shows the effective mTLS mode:
-
 ```text
-       Istio Security Policies per Namespace
- NAMESPACE    PeerAuthentication  AuthorizationPolicies  mTLS-MODE
- team-alpha   1                   3                      STRICT
- platform     1                   8                      STRICT
- team-beta    0                   0                      STRICT (mesh)
+             Istio Security Policies per Namespace
+ NAMESPACE    PEERAUTH  AUTHZ  REQAUTH      mTLS       OVERRIDES
+ ───────────────────────────────────────────────────────────────
+ team-alpha          1      3        0     STRICT              0
+ platform            3      8        1     STRICT              2
+ team-beta           0      0        0  STRICT (mesh)          0
+ PEERAUTH PeerAuthentication, AUTHZ AuthorizationPolicy, REQAUTH RequestAuthentication
 ```
 
-`mTLS-MODE` is the mode of the namespace's own PeerAuthentication without workload selector. Without one, or with mode `UNSET`, the mesh-wide policy from the root namespace applies and is marked `(mesh)`. The root namespace is `istio-system` unless set with `--mesh-root-namespace`. `none` means there is no policy at either level.
+`mTLS` is the mode of the namespace's own PeerAuthentication without workload selector. Without one, or with mode `UNSET`, the mesh-wide policy from the root namespace applies, and kubestats marks it `(mesh)`. `none` means there is no policy at either level. `OVERRIDES` counts PeerAuthentications with a workload selector or port-level mTLS, which deviate from the namespace mode for some workloads.
 
-CSV columns (`istio-policies.csv`): `namespace`, `peer_authentications`, `authorization_policies`, `mtls_mode`.
-
-### Examples
+CSV columns (`istio-policies.csv`): `namespace`, `peer_authentications`, `authorization_policies`, `request_authentications`, `mtls_mode`, `mtls_overrides`, `fetch_errors`.
 
 ```bash
-# Enrollment overview (default when no flag is given)
-uv run analytics istio
-
-# Limit to one namespace
-uv run analytics istio --namespace team-alpha
-uv run analytics istio -n platform
-
-# Traffic policies only
-uv run analytics istio --traffic
-
-# Security policies only
-uv run analytics istio --policies
-
-# External services (ServiceEntries) only
-uv run analytics istio --external
-
-# Combine flags, all three views at once
-uv run analytics istio --traffic --policies --external
-
-# Combined: traffic and security policies
-uv run analytics istio --traffic --policies
-
-# Export external services as CSV
-uv run analytics istio --external --output csv > external-services.csv
-
-# Write traffic policies to a directory (file: istio-traffic.csv)
-uv run analytics istio --traffic --output csv --output-dir ./out/
-
-# OpenShift, same flags, identical output
-uv run analytics --tool oc istio --traffic
+kubestats istio
+kubestats istio --traffic --policies
+kubestats istio --external -o csv > external-services.csv
+kubestats istio -o json > istio.json
 ```
 
-## `analytics all`
+## `kubestats all`
 
-This command runs all reports in one go. It first collects the data in five steps and then renders six sections.
+This command runs all reports. It collects the data in four steps and then renders a cluster summary followed by the report sections.
 
 ```bash
-uv run analytics all [--namespace NS] [--breakdown] [--probe-ignore NAME]...
-                     [--mesh-root-namespace NS] [--output table|csv] [--output-dir DIR]
+kubestats all [--breakdown] [--probe-ignore NAME]... [--mesh-root-namespace NS] [shared options]
 ```
 
 | Option | Description |
 | --- | --- |
-| `--breakdown` | Add the per-namespace CRD instance matrix after the six sections. Table output only. With `--output csv`, kubestats prints a warning and ignores the option. |
+| `--breakdown` | Add the per-namespace CRD instance matrix at the end. Table output only. |
 | `--probe-ignore NAME` | Same as for `adoption`. |
-| `--mesh-root-namespace NS` | Same as for `istio`. Default: `istio-system`. |
+| `--mesh-root-namespace NS` | Same as for `istio`. |
 | `--output-dir DIR` | Required for `--output csv`. Without it, kubestats prints an error and exits with code 1. |
 
-`all` runs `crds` without filters, that is without `--search`, `--group` and `--all`. It lists the pods once and uses the result for both the adoption and the Istio report.
+`all` runs `crds` without filters, that is without `--search`, `--group` and `--all`.
 
 ```text
-╭─ kubectl analytics — all reports ──────────────╮
-│ Namespaces: 24  Output: table                  │
-╰────────────────────────────────────────────────╯
-✓ [1/5] CRD statistics       3.2s
-✓ [2/5] Pods                 0.9s
-✓ [3/5] Adoption metrics     1.8s
-✓ [4/5] Istio stats          1.1s
-✓ [5/5] Service entries      0.4s
-
-──────────── Custom Resource Adoption ────────────
- ...table...
-─────────── Adoption Rate Metrics ────────────────
- ...table...
-──────────── Istio Enrollment ────────────────────
- ...
+╭─────────────────────────────────────────────╮
+│ kubestats (kubectl): all reports            │
+│ Namespaces: 24 (61 excluded)  Output: table │
+╰─────────────────────────────────────────────╯
+✓ [1/4] CRD statistics   0:00:03
+✓ [2/4] Adoption metrics 0:00:02
+✓ [3/4] Istio stats      0:00:01
+✓ [4/4] Service entries  0:00:00
 ```
 
-The six sections are Custom Resource Adoption, Adoption Rate Metrics, Istio Enrollment, Istio Traffic Policies, Istio Security Policies and Istio External Services. The header panel and the progress display go to stderr, the tables to stdout. With `--output-dir`, the header also shows the directory.
-
-In OpenShift mode the header shows `oc analytics`:
+The cluster summary puts the key figures of all reports in one table:
 
 ```text
-╭─ oc analytics — all reports ────────────────────╮
-│ Namespaces: 18  Output: table                   │
-╰─────────────────────────────────────────────────╯
+                              Cluster Summary
+ AREA        METRIC                                             VALUE  SHARE
+ Workloads   Pods with CPU and memory requests             412/530 pods    77%
+ Workloads   Pods with memory limit                        380/530 pods    71%
+ Workloads   Pods with CPU limit                           120/530 pods    22%
+ Workloads   Pods with liveness and readiness probes       301/470 pods    64%
+ Workloads   Replicated workloads covered by a PDB     58/96 workloads    60%
+ Workloads   Workloads managed by Flux or Argo CD     150/210 workloads   71%
+ Namespaces  With NetworkPolicy                          18/24 namespaces  75%
+ Namespaces  With ResourceQuota                          20/24 namespaces  83%
+ Namespaces  With LimitRange                             12/24 namespaces  50%
+ Mesh        Eligible pods in the mesh (sidecar or ambient) 420/480 pods  87%
+ Mesh        Namespaces with mesh injection              19/24 namespaces  79%
+ Mesh        Namespaces with STRICT mTLS                 24/24 namespaces 100%
+ Mesh        istio-proxy versions in use                  1.31.0, 1.32.1
 ```
 
-With `--output csv`, kubestats writes one file per report and then lists the written files on stderr.
+The sections that follow are Custom Resource Adoption, the four adoption tables, Istio Enrollment, Istio Traffic Resources, Istio Security Policies and Istio External Services. A section without data shows a short note instead of an empty table. The header panel and the progress display go to stderr, the tables to stdout.
 
-Examples:
+With `--output csv`, kubestats writes `summary.csv`, `crds.csv`, `adoption.csv`, `istio.csv`, `istio-traffic.csv`, `istio-policies.csv` and `istio-external.csv` and lists them on stderr. With `--output json`, it writes one document to stdout, or `report.json` with `--output-dir`.
 
 ```bash
-# All namespaces, table output (default)
-uv run analytics all
-
-# Limit to one namespace
-uv run analytics all --namespace platform
-uv run analytics all -n team-alpha
-
-# Include the per-namespace CRD instance matrix (table output only)
-uv run analytics all --breakdown
-
-# CSV, --output-dir is required; writes one file per report:
-#   crds.csv, adoption.csv, istio.csv,
-#   istio-traffic.csv, istio-policies.csv, istio-external.csv
-uv run analytics all --output csv --output-dir ./reports/
-
-# OpenShift, adoption.csv includes route_count and deploymentconfig_count
-uv run analytics --tool oc all --output csv --output-dir ./reports/
+kubestats all
+kubestats all --breakdown
+kubestats all -o csv --output-dir ./reports/
+kubestats all -o json > report.json
+kubestats --tool oc all -o csv --output-dir ./openshift-report/
 ```
+
+## `kubestats doctor`
+
+This command asks the API server, through `SelfSubjectAccessReview`, whether the current user may `list` every resource type the reports read.
+
+```bash
+kubestats doctor [--namespace NS] [--mesh-root-namespace NS]
+```
+
+Without `--namespace`, kubestats checks cluster-wide permissions, which it tries first when collecting. With `--namespace`, it checks namespaced resources in that namespace, plus PeerAuthentications in the mesh root namespace for the mesh-wide mTLS policy. Cluster-scoped resources (namespaces, CRDs, OpenShift projects) are always checked cluster-wide. Resource types that are not installed show `-` and `not installed` and need no permission.
+
+`doctor` exits with code 2 if a permission is missing. [deploy/rbac.yaml](deploy/rbac.yaml) contains a read-only ClusterRole `kubestats-reader` with every permission the reports need. It does not grant `list` on all resources, because a wildcard rule would include Secrets.
 
 ## Output formats
 
-All commands support `--output table|csv`.
-
-- `table` (default) renders the report in the terminal with Rich. OpenShift-specific columns appear automatically when there is data.
-- `csv` writes one row per resource and always includes all fields. OpenShift fields are `0` on non-OpenShift clusters. Without `--output-dir`, the CSV goes to stdout. With `--output-dir`, each report goes to its own file.
-
-| Report | CSV file |
+| Format | Behaviour |
 | --- | --- |
-| `crds` | `crds.csv` |
-| `adoption` | `adoption.csv` |
-| `istio` (enrollment) | `istio.csv` |
-| `istio --traffic` | `istio-traffic.csv` |
-| `istio --policies` | `istio-policies.csv` |
-| `istio --external` | `istio-external.csv` |
+| `table` | Rich tables in the terminal. When stdout is not a terminal and `COLUMNS` is not set, kubestats renders 180 columns wide instead of Rich's default 80. |
+| `csv` | One row per resource with all fields, including `fetch_errors`. Unknown values are empty cells. Without `--output-dir`, the CSV goes to stdout; with it, each report goes to its own file. |
+| `json` | One document with a `meta` block (tool version, timestamp, kubeconfig context, backend, evaluated and excluded namespaces, options) and one key per report. Unknown values are `null`, and every entry keeps its `fetch_errors`. |
 
-If `istio` writes several views to stdout, the CSV blocks follow each other, each with its own header line.
+| Report | CSV file | JSON key |
+| --- | --- | --- |
+| `all` summary | `summary.csv` | `summary` |
+| `crds` | `crds.csv` | `crds` |
+| `adoption` | `adoption.csv` | `adoption` |
+| `istio` (enrollment) | `istio.csv` | `istio` |
+| `istio --traffic` | `istio-traffic.csv` | `istio` |
+| `istio --policies` | `istio-policies.csv` | `istio` |
+| `istio --external` | `istio-external.csv` | `service_entries` |
 
-Tables and CSV data go to stdout. Status messages, progress, warnings and the fetch error table go to stderr, so redirecting stdout to a file captures only the report.
+If `istio` writes several CSV views to stdout, the CSV blocks follow each other, each with its own header line.
 
-```bash
-# stream CSV to stdout
-uv run analytics istio --external --output csv > external-services.csv
+Tables, CSV and JSON go to stdout. Status messages, progress, warnings and the fetch error table go to stderr, so redirecting stdout to a file captures only the report.
 
-# write to directory
-uv run analytics crds --output csv --output-dir ./out/
+## Exit codes
 
-# OpenShift full export
-uv run analytics --tool oc all --output csv --output-dir ./openshift-report/
-```
+| Code | Meaning |
+| --- | --- |
+| `0` | Report complete. |
+| `1` | Error: kubeconfig cannot be loaded, namespace not found, API server unreachable, an API error outside the per-metric collection (for example listing namespaces or CRDs), or `all -o csv` without `--output-dir`. |
+| `2` | Report produced, but some values could not be fetched (shown as `?`). For `doctor`: a permission is missing. |
 
-### Values that could not be fetched
+## Values that could not be fetched
 
-A 404 means the resource type is not installed and counts as `0`. Any other API error (missing RBAC permission, rate limit, server error) makes the value unknown rather than zero. The table shows `?`, the CSV an empty cell. For CRDs the totals become lower bounds (`5+?`), and the CSV column `fetch_errors` names the affected namespaces with the reason. After the report, a "Fetch errors" table on stderr lists namespace, metric and reason for each unknown value.
+kubestats first asks API discovery whether a resource type is installed. A type that is not installed counts as `0`. This also holds for users without list rights, who get a 403 from the API server even for types that do not exist.
 
-Some metrics are required for a namespace row. If kubestats cannot list pods, Deployments, HorizontalPodAutoscalers, NetworkPolicies, ResourceQuotas, LimitRanges, StatefulSets, Ingresses, PersistentVolumeClaims or ServiceAccounts in a namespace, it logs a warning and leaves the namespace out of the adoption report. The Istio report leaves out a namespace whose pods it cannot list. Only `PDB`, `VPA`, `FLUX`, `ARGO`, `ROUTES`, `DC` and the Istio resource counts can show `?`.
+Any other API error (missing RBAC permission, rate limit, server error) makes the value unknown rather than zero. The table shows `?`, the CSV an empty cell, JSON `null`. For CRDs the totals become lower bounds (`5+?`). After the report, a "Fetch errors" table on stderr lists namespace, metric and reason for each unknown value, and kubestats exits with code 2.
 
-If kubeconfig cannot be loaded, kubestats prints `Cannot load kubeconfig` with the reason and exits with code 1. An API error outside the per-metric collection, for example when listing namespaces, ends the run with `Kubernetes API error` and exit code 1.
+A failed listing only affects the values derived from it. The namespace keeps its row, and the `TOTAL` row shows `?` for the affected columns.
 
-### Requests
+An error outside the per-metric collection, for example when listing namespaces or CRDs, ends the run with `Kubernetes API error`, the failed request (`GET /apis/...`) and exit code 1. For a 403, kubestats points to `kubestats doctor`.
 
-kubestats lists each resource type once for all namespaces, in pages of 500 items, and groups the items by namespace. If RBAC grants access to only some namespaces, the cluster-wide list fails with 403 and kubestats sends one request per namespace instead. With `--namespace`, kubestats sends the namespaced request directly. Each request times out after 30 seconds. A timeout counts as a fetch error, like any other API error. The `all` command lists pods once and uses the result for both the adoption and the Istio report.
+## Requests
+
+kubestats lists each resource type once for all namespaces, in pages of 500 items, and groups the items by namespace. If RBAC grants access to only some namespaces, the cluster-wide list fails with 403 and kubestats sends one request per namespace instead. With `--namespace`, it sends the namespaced request directly.
+
+- Independent listings run in parallel, eight at a time by default (`--workers`).
+- Counts (CRD instances, PVCs, ServiceAccounts, Istio resources, ...) only request object metadata.
+- kubestats caches every listing for the run, so `all` lists pods once for adoption and Istio, and the Istio CRDs once for the CRD and Istio reports.
+- An expired continue token (410 Gone) restarts the listing once.
+- Each request times out after 30 seconds (`--request-timeout`), with one retry. After the first timeout or connection error, all further requests fail at once, and kubestats ends with `Cannot reach the API server` and exit code 1.
