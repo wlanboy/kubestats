@@ -1,18 +1,24 @@
-"""Rich table rendering — returns Table renderables, never prints directly."""
+"""Rich table rendering: returns renderables, never prints directly."""
 from __future__ import annotations
+
+from collections.abc import Callable, Sequence
 
 from rich import box
 from rich.table import Table
 
+from .doctor import Permission
 from .models import (
+    CLUSTER_KEY,
     AdoptionStat,
     CRDStat,
     FetchError,
     IstioNamespaceStat,
     ServiceEntryStat,
 )
+from .summary import Figure, adoption_totals, istio_totals
 
 UNKNOWN = "?"   # value could not be fetched (see the fetch error list)
+NA = "n/a"
 
 _MTLS_COLOR: dict[str, str] = {
     "STRICT": "green",
@@ -27,29 +33,41 @@ def _n(value: object) -> str:
     return UNKNOWN if value is None else str(value)
 
 
-def _pct(part: int, total: int) -> str:
-    if total == 0:
-        return "n/a"
-    return f"{part * 100 // total}%"
+def _of(part: int | None, whole: int | None) -> str:
+    """'part/whole', '?' if either is unknown."""
+    if part is None or whole is None:
+        return UNKNOWN
+    return f"{part}/{whole}"
 
 
-def _yn(value: bool, *, color: bool = True) -> str:
-    if value:
-        return "[green]yes[/green]" if color else "yes"
-    return "[red]no[/red]" if color else "no"
+def _pct(part: int | None, whole: int | None) -> str:
+    if part is None or whole is None:
+        return UNKNOWN
+    if whole == 0:
+        return NA
+    return f"{part * 100 // whole}%"
+
+
+def _yn(value: bool | None) -> str:
+    if value is None:
+        return UNKNOWN
+    return "[green]yes[/green]" if value else "[red]no[/red]"
 
 
 def _table(title: str, first_column: str) -> Table:
-    """A table with the standard title/box styling and its first (identifying) column."""
+    """A table with the standard styling and its first (identifying) column.
+
+    Headers never wrap and keep their full width; when the terminal is too
+    narrow, the first column folds instead of turning headers into '…'.
+    """
     table = Table(title=title, box=box.SIMPLE_HEAD)
-    table.add_column(first_column, style="cyan", no_wrap=True)
+    table.add_column(first_column, style="cyan", overflow="fold", min_width=8)
     return table
 
 
-def _add_rows(table: Table, stats: list, *fields: str) -> None:
-    """Add one row per stat, projecting each onto `fields` in order."""
-    for s in stats:
-        table.add_row(*(_n(getattr(s, f)) for f in fields))
+def _col(table: Table, header: str, justify: str = "right") -> None:
+    table.add_column(header, justify=justify, no_wrap=True,  # type: ignore[arg-type]
+                     min_width=max(len(line) for line in header.split("\n")))
 
 
 # ---------------------------------------------------------------------------
@@ -58,171 +76,228 @@ def _add_rows(table: Table, stats: list, *fields: str) -> None:
 
 def render_crds(stats: list[CRDStat], total_namespaces: int) -> Table:
     table = _table("Custom Resource Adoption", "CRD")
-    table.add_column("NAMESPACES", justify="right")
-    table.add_column("INSTANCES", justify="right")
-    table.add_column("ADOPTION", justify="right")
+    _col(table, "SCOPE", "left")
+    _col(table, "NAMESPACES")
+    _col(table, "INSTANCES")
+    _col(table, "ADOPTION")
 
     for s in stats:
         # With fetch errors the counts are lower bounds: "3+?" instead of "3".
         unknown = f"+{UNKNOWN}" if s.fetch_errors else ""
-        table.add_row(
-            s.name,
-            f"{s.namespace_count}{unknown} / {total_namespaces}",
-            f"{s.total_instances}{unknown}",
-            _pct(s.namespace_count, total_namespaces) + unknown,
-        )
-
+        if s.namespaced:
+            namespaces = f"{s.namespace_count}{unknown} / {total_namespaces}"
+            adoption = _pct(s.namespace_count, total_namespaces) + unknown
+        else:
+            namespaces = adoption = NA
+        table.add_row(s.name, "namespaced" if s.namespaced else "cluster",
+                      namespaces, f"{s.total_instances}{unknown}", adoption)
     return table
 
 
-def render_crds_per_namespace(stats: list[CRDStat],
-                               namespace_names: list[str]) -> Table:
+def render_crds_per_namespace(stats: list[CRDStat], namespace_names: list[str]) -> Table:
     """Per-namespace breakdown: rows = namespaces, columns = CRDs."""
     table = _table("CRD Instances per Namespace", "NAMESPACE")
     for s in stats:
-        table.add_column(f"{s.kind}\n[dim]{s.group}[/dim]", justify="right")
-
+        table.add_column(f"{s.kind}\n[dim]{s.group}[/dim]", justify="right", no_wrap=True)
     for ns in namespace_names:
-        row = [ns] + [
+        table.add_row(ns, *(
             UNKNOWN if ns in s.fetch_errors else str(s.instances_by_namespace.get(ns, 0))
-            for s in stats
-        ]
-        table.add_row(*row)
-
+            for s in stats))
     return table
 
 
+def crd_breakdown_namespaces(stats: list[CRDStat]) -> list[str]:
+    names = {ns for s in stats for ns in (*s.instances_by_namespace, *s.fetch_errors)}
+    # "(cluster)" sorts first by its parenthesis
+    return sorted(names, key=lambda n: (n != CLUSTER_KEY, n))
+
+
 # ---------------------------------------------------------------------------
-# Adoption rate
+# Adoption: three tables, each narrow enough for a normal terminal
 # ---------------------------------------------------------------------------
 
-def render_adoption(stats: list[AdoptionStat]) -> Table:
-    show_oc = any(s.route_count != 0 or s.deploymentconfig_count != 0 for s in stats)
-
-    table = _table("Adoption Rate per Namespace", "NAMESPACE")
-    table.add_column("PODS", justify="right")
-    table.add_column("LIMITS", justify="right")
-    table.add_column("PROBES", justify="right")
-    table.add_column("NETPOL", justify="center")
-    table.add_column("QUOTA", justify="center")
-    table.add_column("LIMITRANGE", justify="center")
-    table.add_column("DEPLOYS", justify="right")
-    table.add_column("STS", justify="right")
-    table.add_column("INGRESS", justify="right")
-    table.add_column("PVC", justify="right")
-    table.add_column("SA", justify="right")
-    table.add_column("PDB", justify="right")
-    table.add_column("HPA", justify="right")
-    table.add_column("VPA", justify="right")
-    table.add_column("FLUX", justify="right")
-    table.add_column("ARGO", justify="right")
-    if show_oc:
-        table.add_column("ROUTES", justify="right")
-        table.add_column("DC", justify="right")
-
+def _adoption_table(title: str, stats: list[AdoptionStat],
+                    columns: Sequence[tuple[str, Callable[[AdoptionStat], str], str]],
+                    total_columns: Sequence[Callable[[AdoptionStat, int], str]] | None = None,
+                    ) -> Table:
+    table = _table(title, "NAMESPACE")
+    for header, _, justify in columns:
+        _col(table, header, justify)
     for s in stats:
-        row = [
-            s.namespace,
-            str(s.pod_count),
-            f"{s.pods_with_limits}/{s.pod_count}",
-            f"{s.pods_with_probes}/{s.pod_count}",
-            _yn(s.has_network_policy),
-            _yn(s.has_resource_quota),
-            _yn(s.has_limit_range),
-            str(s.deployment_count),
-            str(s.statefulset_count),
-            str(s.ingress_count),
-            str(s.pvc_count),
-            str(s.serviceaccount_count),
-            _n(s.pdb_count),
-            str(s.hpa_count),
-            _n(s.vpa_count),
-            _n(s.flux_resources),
-            _n(s.argocd_resources),
-        ]
-        if show_oc:
-            row += [_n(s.route_count), _n(s.deploymentconfig_count)]
-        table.add_row(*row)
-
+        table.add_row(s.namespace, *(cell(s) for _, cell, _ in columns))
+    if len(stats) > 1:
+        t = adoption_totals(stats)
+        table.add_section()
+        cells = ([cell(t, len(stats)) for cell in total_columns] if total_columns
+                 else [cell(t) for _, cell, _ in columns])
+        table.add_row("[bold]TOTAL[/bold]", *cells)
     return table
 
 
+def render_adoption_workloads(stats: list[AdoptionStat]) -> Table:
+    show_oc = any(s.deploymentconfig_count != 0 for s in stats)
+    cols: list[tuple[str, Callable[[AdoptionStat], str], str]] = [
+        ("PODS", lambda s: _n(s.pod_count), "right"),
+        ("DEPLOY", lambda s: _n(s.deployment_count), "right"),
+        ("STS", lambda s: _n(s.statefulset_count), "right"),
+        ("DS", lambda s: _n(s.daemonset_count), "right"),
+        ("CRON", lambda s: _n(s.cronjob_count), "right"),
+        ("JOBS", lambda s: _n(s.job_count), "right"),
+        ("PVC", lambda s: _n(s.pvc_count), "right"),
+        ("SA", lambda s: _n(s.serviceaccount_count), "right"),
+    ]
+    if show_oc:
+        cols.append(("DC", lambda s: _n(s.deploymentconfig_count), "right"))
+    return _adoption_table("Workloads per Namespace", stats, cols)
+
+
+_HYGIENE: list[tuple[str, Callable[[AdoptionStat], str], str]] = [
+    ("REQUESTS", lambda s: _of(s.pods_with_requests, s.pod_count), "right"),
+    ("MEM-LIMIT", lambda s: _of(s.pods_with_memory_limit, s.pod_count), "right"),
+    ("CPU-LIMIT", lambda s: _of(s.pods_with_cpu_limit, s.pod_count), "right"),
+    ("PROBES", lambda s: _of(s.pods_with_probes, s.probe_pod_count), "right"),
+    ("PDB", lambda s: _of(s.pdb_covered_workloads, s.replicated_workloads), "right"),
+    ("HPA", lambda s: _n(s.hpa_count), "right"),
+    ("KEDA", lambda s: _n(s.keda_count), "right"),
+    ("VPA", lambda s: _n(s.vpa_count), "right"),
+]
+
+
+def render_adoption_hygiene(stats: list[AdoptionStat]) -> Table:
+    return _adoption_table("Workload Hygiene per Namespace", stats, _HYGIENE)
+
+
+def render_adoption_platform(stats: list[AdoptionStat]) -> Table:
+    show_oc = any(s.route_count != 0 for s in stats)
+    cols: list[tuple[str, Callable[[AdoptionStat], str], str]] = [
+        ("NETPOL", lambda s: _yn(s.has_network_policy), "center"),
+        ("QUOTA", lambda s: _yn(s.has_resource_quota), "center"),
+        ("LIMITRANGE", lambda s: _yn(s.has_limit_range), "center"),
+        ("INGRESS", lambda s: _n(s.ingress_count), "right"),
+        ("GATEWAY", lambda s: _n(s.gateway_count), "right"),
+        ("GW-ROUTES", lambda s: _n(s.gateway_route_count), "right"),
+        ("FLUX", lambda s: _n(s.flux_resources), "right"),
+        ("ARGO", lambda s: _n(s.argocd_resources), "right"),
+        ("GITOPS", lambda s: _of(s.gitops_workloads, s.workload_count), "right"),
+    ]
+    if show_oc:
+        cols.append(("ROUTES", lambda s: _n(s.route_count), "right"))
+    # In the TOTAL row the yes/no columns become "namespaces with it / all".
+    def share(attr: str) -> Callable[[AdoptionStat, int], str]:
+        return lambda t, n: _of(getattr(t, attr), n)
+
+    def same(cell: Callable[[AdoptionStat], str]) -> Callable[[AdoptionStat, int], str]:
+        return lambda t, _n_namespaces: cell(t)
+
+    totals = [share("has_network_policy"), share("has_resource_quota"),
+              share("has_limit_range")] + [same(col[1]) for col in cols[3:]]
+    return _adoption_table("Platform Features per Namespace", stats, cols, totals)
+
+
+def render_adoption(stats: list[AdoptionStat]) -> list[Table]:
+    return [render_adoption_workloads(stats), render_adoption_hygiene(stats),
+            render_adoption_platform(stats)]
+
+
 # ---------------------------------------------------------------------------
-# Istio enrollment
+# Istio
 # ---------------------------------------------------------------------------
 
 def render_istio(stats: list[IstioNamespaceStat]) -> Table:
     table = _table("Istio Namespace Enrollment", "NAMESPACE")
     show_ambient = any(s.ambient_count for s in stats)
+    show_gateways = any(s.gateway_pod_count for s in stats)
 
-    table.add_column("INJECTION", justify="center")
-    table.add_column("SIDECARS", justify="right")
+    _col(table, "INJECTION", "center")
+    _col(table, "PODS")
+    _col(table, "ELIGIBLE")
+    _col(table, "SIDECARS")
     if show_ambient:
-        table.add_column("AMBIENT", justify="right")
-    table.add_column("PODS", justify="right")
-    table.add_column("COVERAGE", justify="right")
+        _col(table, "AMBIENT")
+    _col(table, "COVERAGE")
+    _col(table, "OPT-OUT")
+    _col(table, "MISSING")
+    if show_gateways:
+        _col(table, "GATEWAYS")
+    _col(table, "PROXY", "left")
+
+    def row(s: IstioNamespaceStat, injection: str) -> list[str]:
+        coverage = _pct(s.meshed_pods, s.mesh_eligible_pods)
+        missing = _n(s.missing_sidecar_count)
+        if s.missing_sidecar_count:
+            missing = f"[yellow]{missing}[/yellow]"
+        cells = [injection, _n(s.pod_count), _n(s.mesh_eligible_pods), _n(s.sidecar_count)]
+        if show_ambient:
+            cells.append(_n(s.ambient_count))
+        cells += [coverage, _n(s.opt_out_count), missing]
+        if show_gateways:
+            cells.append(_n(s.gateway_pod_count))
+        cells.append(", ".join(s.proxy_versions))
+        return cells
 
     for s in stats:
-        coverage = "n/a" if s.coverage_pct is None else f"{s.coverage_pct}%"
         color = "green" if s.injection_enabled else "red"
-        row = [
-            s.namespace,
-            f"[{color}]{s.injection_mode}[/{color}]",
-            str(s.sidecar_count),
-        ]
-        if show_ambient:
-            row.append(str(s.ambient_count))
-        row += [str(s.pod_count), coverage]
-        table.add_row(*row)
-
+        table.add_row(s.namespace, *row(s, f"[{color}]{s.injection_mode}[/{color}]"))
+    if len(stats) > 1:
+        table.add_section()
+        injected = sum(1 for s in stats if s.injection_enabled)
+        table.add_row("[bold]TOTAL[/bold]", *row(istio_totals(stats), f"{injected}/{len(stats)}"))
     return table
 
 
-# ---------------------------------------------------------------------------
-# Istio traffic policies
-# ---------------------------------------------------------------------------
+def _count_table(title: str, stats: list[IstioNamespaceStat],
+                 columns: Sequence[tuple[str, str]]) -> Table:
+    table = _table(title, "NAMESPACE")
+    for header, _ in columns:
+        _col(table, header)
+    rows = list(stats)
+    for s in rows:
+        table.add_row(s.namespace, *(_n(getattr(s, f)) for _, f in columns))
+    if len(rows) > 1:
+        t = istio_totals(rows)
+        table.add_section()
+        table.add_row("[bold]TOTAL[/bold]", *(_n(getattr(t, f)) for _, f in columns))
+    return table
+
 
 def render_istio_traffic(stats: list[IstioNamespaceStat]) -> Table:
-    table = _table("Istio Traffic Policies per Namespace", "NAMESPACE")
-    table.add_column("VirtualServices", justify="right")
-    table.add_column("DestinationRules", justify="right")
-    table.add_column("Gateways", justify="right")
-    table.add_column("ServiceEntries", justify="right")
-    table.add_column("WorkloadEntries", justify="right")
+    return _count_table("Istio Traffic Resources per Namespace", stats, [
+        ("VirtualServices", "virtual_services"),
+        ("DestinationRules", "destination_rules"),
+        ("Gateways", "gateways"),
+        ("ServiceEntries", "service_entries"),
+        ("WorkloadEntries", "workload_entries"),
+        ("Sidecars", "sidecars"),
+        ("EnvoyFilters", "envoy_filters"),
+        ("Telemetry", "telemetries"),
+    ])
 
-    _add_rows(table, stats, "namespace", "virtual_services", "destination_rules",
-              "gateways", "service_entries", "workload_entries")
-
-    return table
-
-
-# ---------------------------------------------------------------------------
-# Istio security policies
-# ---------------------------------------------------------------------------
 
 def render_istio_policies(stats: list[IstioNamespaceStat]) -> Table:
     table = _table("Istio Security Policies per Namespace", "NAMESPACE")
-    table.add_column("PeerAuthentication", justify="right")
-    table.add_column("AuthorizationPolicies", justify="right")
-    table.add_column("mTLS-MODE", justify="center")
+    _col(table, "PeerAuthentication")
+    _col(table, "AuthorizationPolicies")
+    _col(table, "RequestAuthentication")
+    _col(table, "mTLS-MODE", "center")
+    _col(table, "OVERRIDES")
 
     for s in stats:
         mode = _n(s.mtls_mode)
         # "STRICT (mesh)" is colored like "STRICT"
         color = _MTLS_COLOR.get(mode.split(" ", 1)[0], "white")
+        overrides = _n(s.mtls_overrides)
+        if s.mtls_overrides:
+            overrides = f"[yellow]{overrides}[/yellow]"
         table.add_row(
             s.namespace,
             _n(s.peer_authentications),
             _n(s.authorization_policies),
+            _n(s.request_authentications),
             f"[{color}]{mode}[/{color}]",
+            overrides,
         )
-
     return table
 
-
-# ---------------------------------------------------------------------------
-# External services (ServiceEntries)
-# ---------------------------------------------------------------------------
 
 def render_service_entries(entries: list[ServiceEntryStat]) -> Table:
     table = _table("Istio External Services (ServiceEntries)", "NAMESPACE")
@@ -230,30 +305,53 @@ def render_service_entries(entries: list[ServiceEntryStat]) -> Table:
     table.add_column("HOSTS")
     table.add_column("RESOLUTION", justify="center")
     table.add_column("PORTS")
-
     for e in entries:
-        table.add_row(
-            e.namespace,
-            e.name,
-            ", ".join(e.hosts),
-            e.resolution,
-            ", ".join(e.ports),
-        )
-
+        table.add_row(e.namespace, e.name, ", ".join(e.hosts), e.resolution, ", ".join(e.ports))
     return table
 
 
 # ---------------------------------------------------------------------------
-# Fetch errors
+# Cluster summary, permissions, fetch errors
 # ---------------------------------------------------------------------------
+
+def render_summary(figures: list[Figure], proxy_versions: list[str]) -> Table:
+    table = Table(title="Cluster Summary", box=box.SIMPLE_HEAD)
+    table.add_column("AREA", style="cyan", no_wrap=True)
+    table.add_column("METRIC")
+    _col(table, "VALUE")
+    _col(table, "SHARE")
+    for f in figures:
+        table.add_row(f.area, f.metric, f"{_of(f.part, f.total)} {f.unit}",
+                      _pct(f.part, f.total))
+    if proxy_versions:
+        versions = ", ".join(proxy_versions)
+        if len(proxy_versions) > 1:
+            versions = f"[yellow]{versions}[/yellow]"
+        table.add_row("Mesh", "istio-proxy versions in use", versions, "")
+    return table
+
+
+def render_permissions(perms: list[Permission]) -> Table:
+    table = Table(title="Permissions (verb: list)", box=box.SIMPLE_HEAD)
+    table.add_column("RESOURCE", style="cyan", no_wrap=True)
+    table.add_column("SCOPE")
+    table.add_column("ALLOWED", justify="center")
+    table.add_column("USED BY")
+    table.add_column("DETAIL", style="dim")
+    for perm in perms:
+        if not perm.installed:
+            allowed = "[dim]-[/dim]"
+        else:
+            allowed = UNKNOWN if perm.allowed is None else _yn(perm.allowed)
+        table.add_row(perm.gvr.label, perm.scope, allowed, perm.used_by, perm.detail)
+    return table
+
 
 def render_fetch_errors(errors: list[FetchError]) -> Table:
     table = _table(f"Fetch errors (values shown as '{UNKNOWN}' are unknown, not zero)",
                    "NAMESPACE")
     table.add_column("METRIC")
     table.add_column("REASON", style="red")
-
     for e in sorted(errors, key=lambda e: (e.namespace, e.metric)):
         table.add_row(e.namespace, e.metric, e.reason)
-
     return table
