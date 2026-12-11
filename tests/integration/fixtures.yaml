@@ -1,0 +1,147 @@
+# Fixture for tests/integration/test_live.py. Covers the cases that unit
+# tests can only simulate: gateway pods, finished Job pods, CPU limits left
+# out on purpose, HPA targets by kind, PDB selectors and GitOps labels.
+#
+#   kubectl apply -f tests/integration/fixtures.yaml
+#   kubectl -n ks-fixture wait --for=condition=complete job/once --timeout=120s
+#   kubectl -n ks-fixture rollout status deploy/web --timeout=120s
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ks-fixture
+---
+# 2 replicas: requests and memory limit, no CPU limit; probes; managed by Argo CD
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: ks-fixture
+  labels: {argocd.argoproj.io/instance: demo}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web, tier: frontend}}
+    spec:
+      containers:
+        - name: web
+          image: registry.k8s.io/pause:3.10
+          resources: {requests: {cpu: 5m, memory: 8Mi}, limits: {memory: 16Mi}}
+          livenessProbe: {tcpSocket: {port: 1}, initialDelaySeconds: 3600}
+          readinessProbe: {exec: {command: ["/pause", "-v"]}}
+---
+# 1 replica, no resources, no probes; HPA targets it
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: ks-fixture
+spec:
+  serviceName: db
+  replicas: 1
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      containers:
+        - name: db
+          image: registry.k8s.io/pause:3.10
+---
+# Looks like an Istio gateway: istio-proxy running as router. Not a sidecar,
+# exempt from the probe check, not eligible for mesh coverage.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gateway
+  namespace: ks-fixture
+spec:
+  containers:
+    - name: istio-proxy
+      image: registry.k8s.io/pause:3.10
+      args: [proxy, router]
+      resources: {requests: {cpu: 5m, memory: 8Mi}, limits: {cpu: 50m, memory: 16Mi}}
+---
+# Opted out of injection by label
+apiVersion: v1
+kind: Pod
+metadata:
+  name: opt-out
+  namespace: ks-fixture
+  labels: {sidecar.istio.io/inject: "false"}
+spec:
+  containers:
+    - name: tool
+      image: registry.k8s.io/pause:3.10
+      resources: {requests: {cpu: 5m, memory: 8Mi}}
+---
+# Runs to completion: its pod must not count
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: once
+  namespace: ks-fixture
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: once
+          image: registry.k8s.io/pause:3.10
+          command: ["/pause", "-v"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+  namespace: ks-fixture
+spec:
+  schedule: "0 3 * * *"
+  suspend: true
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers: [{name: c, image: registry.k8s.io/pause:3.10}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+  namespace: ks-fixture
+spec:
+  minAvailable: 1
+  selector:
+    matchExpressions: [{key: tier, operator: In, values: [frontend]}]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: db
+  namespace: ks-fixture
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: StatefulSet, name: db}
+  minReplicas: 1
+  maxReplicas: 2
+  metrics: [{type: Resource, resource: {name: cpu, target: {type: Utilization, averageUtilization: 80}}}]
+---
+# Wrong kind for "web": must not count as an autoscaled workload
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web-wrong-kind
+  namespace: ks-fixture
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: StatefulSet, name: web}
+  minReplicas: 1
+  maxReplicas: 2
+  metrics: [{type: Resource, resource: {name: cpu, target: {type: Utilization, averageUtilization: 80}}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: ks-fixture
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
