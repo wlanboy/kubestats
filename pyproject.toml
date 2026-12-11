@@ -13,7 +13,9 @@ dependencies = [
 ]
 
 [project.scripts]
-analytics = "kubestats.main:main"
+kubestats = "kubestats.cli:main"
+# Former command name, kept as an alias.
+analytics = "kubestats.cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -32,3 +34,6 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "integration: needs a live cluster with tests/integration/fixtures.yaml applied (KUBESTATS_INTEGRATION=1)",
+]
