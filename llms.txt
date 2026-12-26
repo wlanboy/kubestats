@@ -1,0 +1,51 @@
+# kubestats
+
+> Read-only command-line tool that reports CRD adoption, workload hygiene, platform guardrails, GitOps coverage and Istio service mesh coverage per namespace for Kubernetes and OpenShift clusters.
+
+kubestats talks to the Kubernetes API through the official Python client and does not call the `kubectl` or `oc` binaries. The global `--tool kubectl|oc` flag selects the backend. With `oc`, it lists namespaces through OpenShift projects and adds Routes and DeploymentConfigs to the adoption report. It skips the system namespaces `kube-*`, `openshift` and `openshift-*` unless `--include-system` is set. Values it could not read show as `?`, as an empty CSV cell or as JSON `null`, and the run then exits with code 2.
+
+Requirements: Python >= 3.14 and a valid kubeconfig (`~/.kube/config`, `$KUBECONFIG` or `--kubeconfig`) or an in-cluster service account. On OpenShift, `oc login` fills the kubeconfig. The user needs read access to the resources the reports list. `deploy/rbac.yaml` contains the read-only ClusterRole `kubestats-reader`, and `kubestats doctor` shows which permissions are missing.
+
+Run from the source tree with `uv sync` and `uv run kubestats --help` (or `uv run main.py --help`). To install it as a global tool, run `uv build` and `uv tool install dist/kubestats-*.whl`. The former command name `analytics` still works as an alias.
+
+## Docs
+
+- [README](https://github.com/wlanboy/kubestats/blob/main/README.md): purpose, design goals, installation, quickstart, `kubectl` vs `oc` backend, global options
+- [Command reference](https://github.com/wlanboy/kubestats/blob/main/commands.md): all commands with options, output columns, output formats, exit codes and API request behaviour
+- [RBAC](https://github.com/wlanboy/kubestats/blob/main/deploy/rbac.yaml): read-only ClusterRole `kubestats-reader` with every permission the reports need
+
+## Commands
+
+Global options (before the sub-command):
+
+- `--tool`, `-t kubectl|oc`: backend, `kubectl` by default
+- `--kubeconfig PATH`: kubeconfig file, default `~/.kube/config` or `$KUBECONFIG`
+- `--context TEXT`: kubeconfig context to activate
+- `--request-timeout SECONDS`: timeout per API request, default 30
+- `--workers N`: parallel API requests, default 8
+- `--verbose`, `-v`: debug messages to stderr
+- `--version`, `-V`: print the version and exit
+
+Options shared by `crds`, `adoption`, `istio` and `all`:
+
+- `--namespace`, `-n NS`: evaluate only this namespace, disables the namespace filters
+- `--exclude`, `-x PATTERN`: skip namespaces matching the glob pattern, repeatable
+- `--selector`, `-l SELECTOR`: only namespaces matching the label selector
+- `--include-system`: also report the system namespaces
+- `--output`, `-o table|csv|json`: output format, `table` by default
+- `--output-dir DIR`: write CSV or JSON files to this directory instead of stdout
+
+Commands:
+
+- `kubestats crds [--breakdown] [--search TEXT] [--group GROUP] [--all]`: instances of each CRD and the share of namespaces that use it. `--breakdown` adds the per-namespace matrix (table only), `-s/--search` filters by name, kind or group, `-g/--group` by API group, `--all` includes CRDs with zero instances.
+- `kubestats adoption [--probe-ignore NAME]`: workloads, requests and limits, probes, PDB and autoscaler coverage, NetworkPolicies, quotas, Ingress and Gateway API, Flux and Argo CD per namespace. `--probe-ignore` names a container to skip in the probe check (repeatable, default `istio-proxy`).
+- `kubestats istio [--traffic] [--external] [--policies] [--mesh-root-namespace NS]`: Istio enrollment per namespace if no flag is set. `--traffic` shows traffic resources, `--external` the ServiceEntries, `--policies` the security policies. `--mesh-root-namespace` defaults to `istio-system`.
+- `kubestats all [--breakdown] [--probe-ignore NAME] [--mesh-root-namespace NS]`: cluster summary followed by all reports. `--output csv` requires `--output-dir`.
+- `kubestats doctor [--namespace NS] [--mesh-root-namespace NS]`: checks through `SelfSubjectAccessReview` whether the current user may list every resource the reports read. Exits with code 2 if a permission is missing.
+
+Exit codes: 0 success, 1 error, 2 report produced but some values could not be fetched or permissions are missing.
+
+## Optional
+
+- [pyproject.toml](https://github.com/wlanboy/kubestats/blob/main/pyproject.toml): dependencies and the entry points `kubestats` and `analytics`
+- [Integration fixtures](https://github.com/wlanboy/kubestats/blob/main/tests/integration/fixtures.yaml): test resources for the integration tests against a live cluster
