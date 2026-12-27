@@ -58,7 +58,7 @@ pydantic==2.14.4
     #   typer
 pydantic-core==2.50.5
     # via pydantic
-pygments==2.21.0
+pygments==2.21.1
     # via rich
 python-dateutil==4.0.0
     # via kubernetes
@@ -76,7 +76,7 @@ rich==15.0.0
     #   typer
 shellingham==1.5.4
     # via typer
-typer==0.29.5
+typer==0.30.1
     # via kubestats
 typing-extensions==4.16.0
     # via
