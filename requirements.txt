@@ -76,7 +76,7 @@ rich==15.0.0
     #   typer
 shellingham==1.5.4
     # via typer
-typer==0.32.0
+typer==0.35.0
     # via kubestats
 typing-extensions==4.16.0
     # via

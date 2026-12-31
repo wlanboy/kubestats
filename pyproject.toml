@@ -9,7 +9,7 @@ classifiers = ["Private :: Do Not Upload"]
 dependencies = [
     "kubernetes>=37.0.3",
     "rich>=15.0.0",
-    "typer>=0.32.0",
+    "typer>=0.35.0",
 ]
 
 [project.scripts]
